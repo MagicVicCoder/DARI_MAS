@@ -9,6 +9,8 @@ import torch
 
 from dari.backends import GenerationRequest
 from dari.hf_backend import HuggingFaceBackend
+from dari.native import NativeConfig, NativeRuntime
+from dari.schema import Task
 from dari.specialist_data import write_records
 from dari.train_specialist import train_from_file
 
@@ -40,6 +42,29 @@ def valid_response(finding):
 
 @unittest.skipUnless(HAS_MODELS, 'Install .[models] for real Transformers/PEFT integration')
 class RealLibraryTests(unittest.TestCase):
+    def test_native_checkpoints_match_independent_greedy_generation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            write_tiny_model(folder)
+            backend = HuggingFaceBackend.from_specs({"A": {"name_or_path": folder,
+                "deployment_revision": "random-tiny-fixture-v1", "dtype": "float32",
+                "device": "cpu", "temperature": 0, "context_limit": 1024}})
+            runtime = NativeRuntime(backend, NativeConfig(checkpoint_interval=3,
+                boundary_wait=0, anchor_budget=9))
+            task = Task("tiny-native", "Check sign")
+            reference = runtime.standard(task, seed=7)
+            observed = runtime.run(task, seed=7)
+            self.assertEqual(observed.prompt_ids, reference.prompt_ids)
+            self.assertEqual(observed.generated_ids, reference.generated_ids)
+            self.assertEqual(observed.termination, reference.termination)
+            self.assertEqual(observed.candidate, reference.candidate)
+            chunks = [event for event in observed.events if event["kind"] == "anchor"]
+            self.assertGreater(len(chunks), 1)
+            self.assertEqual(chunks[0]["prefill_kind"], "initial")
+            self.assertTrue(all(event["prefill_kind"] == "incremental" and
+                                event["input_tokens"] == 1 for event in chunks[1:]))
+            self.assertEqual(sum(event["forward_calls"] for event in chunks),
+                             len(observed.generated_ids))
+
     def test_hf_loader_and_cached_forward_with_actual_qwen2_class(self):
         with tempfile.TemporaryDirectory() as folder:
             write_tiny_model(folder)

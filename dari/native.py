@@ -116,6 +116,9 @@ class NativeRuntime:
             raise ValueError("Backend must support native token inference")
 
     def initial(self, task, seed=0):
+        reset_cache = getattr(self.backend, "native_reset_cache", None)
+        if reset_cache is not None:
+            reset_cache()
         prompt = ("Solve the problem step by step using the provided evidence and constraints. "
                   "End with a separate line FINAL: followed by only the final answer.\n"
                   + json.dumps({"task": task.question, "sources": task.sources}, ensure_ascii=False))
@@ -216,23 +219,36 @@ class NativeRuntime:
                               fallback)
 
     def specialist_request(self, state, session):
-        assistance = asdict(session.task)
-        del assistance["target"]["hidden"]
-        packet = {"question": state.task.question, "sources": state.task.sources,
-                  "assistance": assistance, "private_history": session.history}
+        assistance = session.task
         directions = {"auto": "Choose the most useful local goal.", "advance": "Advance the unresolved local work.",
                       "verify": "Verify the selected reasoning for concrete errors.",
                       "explore": "Find an independent alternative from the stated premises."}
-        prompt = ("Identify and solve a useful local problem in the selected reasoning object. "
-                  + directions[session.task.assistance_mode] + " "
-                  "Respect the selected assistance direction. State missing prerequisites where needed. "
-                  "Return exactly two JSON strings, work and draft.\n" + json.dumps(packet, ensure_ascii=False))
         cap = min(self.config.stage_budget, self.config.specialist_budget - state.specialist_tokens)
+        sections = [f"Original task\n{state.task.question}"]
+        if state.task.sources:
+            sections.append("Task sources\n" + "\n".join(
+                f"{name}: {source}" for name, source in state.task.sources.items()))
+        sections.append(f"Selected local reasoning\n{assistance.target.original_content}")
+        if assistance.supporting_context:
+            sections.append(f"Supporting context\n{assistance.supporting_context}")
+        for stage, record in enumerate(session.history, 1):
+            sections.append(f"Private stage {stage}\nWork: {record['work']}\nDraft: {record['draft']}")
+        prompt = ("\n\n".join(sections) + "\n\nLocal assistance instructions\n"
+                  + directions[assistance.assistance_mode] + " "
+                  "Identify one concrete local problem and work it out independently. "
+                  "If a premise is missing, say which one. Write a concise actionable note for the Anchor. "
+                  "Avoid copying the input. "
+                  f"Use at most {cap} tokens total and keep the draft within {self.config.draft_budget} tokens. "
+                  'Return one JSON object with two string fields: {"work":"your local analysis",'
+                  '"draft":"your note to the Anchor"}.')
         return GenerationRequest(self.config.specialist_model, "specialist", prompt, cap,
                                  sum(event["kind"] == "specialist" for event in state.events), seed=state.seed)
 
     def specialist_fits(self, state, session):
         request = self.specialist_request(state, session)
+        handles = getattr(self.backend, "handles", None)
+        if handles is not None and request.model_id not in handles:
+            return False
         return request.max_new_tokens > 0 and self.backend.count_tokens(request.model_id, request.prompt) + (
             request.max_new_tokens) <= self.backend.native_limit(request.model_id)
 
@@ -346,4 +362,22 @@ class NativeRuntime:
         return state
 
     def standard(self, task, seed=0):
-        return self.run(task, seed=seed)
+        state = self.initial(task, seed)
+        cap = min(self.config.anchor_budget,
+                  self.backend.native_limit(self.config.anchor_model) - state.position)
+        started = time.perf_counter()
+        reference = getattr(self.backend, "native_standard", None)
+        if reference is None:
+            tokens, state.rng_state, eos, state.anchor_hidden, _ = self.backend.native_generate(
+                self.config.anchor_model, state.context_ids, cap, state.seed, None)
+        else:
+            tokens, eos = reference(self.config.anchor_model, state.context_ids, cap)
+        state.context_ids.extend(tokens)
+        state.generated_ids.extend(tokens)
+        state.termination = "eos" if eos else "budget_or_context"
+        text = self.current_text(state)
+        state.candidate = final_answer(text) if text.strip() else None
+        state.events.append({"kind": "anchor", "input_tokens": len(state.prompt_ids),
+                             "output_tokens": len(tokens), "prefill_kind": "initial",
+                             "ms": (time.perf_counter() - started) * 1000})
+        return state

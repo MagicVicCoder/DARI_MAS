@@ -1,11 +1,19 @@
 # DARI-MAS: native autoregressive reasoning
 
-`dari-run` defaults to native reasoning. Standard CoT and Anchor-only use
-the same token engine, prompt, sampling stream, budget and answer extraction.
+## Research Handoff
+
+[Research Handoff](docs/research_handoff/README.md) collects the implementation audit,
+experiment ledger, representative cases, and open research questions.
+
+`dari-run` defaults to native reasoning. Standard CoT uses the independent
+Hugging Face greedy `generate()` interface with the same initial prompt,
+token budget and answer extraction as Anchor-only.
 The runtime observes generation every 256 tokens by default. It waits a
 bounded number of tokens for a safe textual boundary before offering Help.
 Continue passes the exact existing token IDs to the engine. The HF backend
-replays prefill at chunk boundaries and caches within each chunk.
+retains the active prefix KV cache across contiguous chunks and logs any replay.
+The native Specialist receives labeled text sections and returns JSON
+`work` and `draft` fields.
 
 Use the `native` configuration object to set `checkpoint_interval`,
 `boundary_wait`, `supporting_tokens`, `anchor_budget`, `specialist_budget`,

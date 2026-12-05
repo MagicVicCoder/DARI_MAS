@@ -4,13 +4,19 @@
 
 Native backends expose prompt tokenization, raw text encoding, decoding,
 context limits and generation from exact IDs with an explicit RNG state.
-HF replays the prefix at each chunk and uses a cache within the chunk.
+HF keeps one active native cache. A compatible continuation consumes only the
+unprocessed suffix, including any injection tokens. Divergent branches replay
+their stored prefix. The independent greedy reference uses HF `generate()`.
 Its hidden vector represents the last consumed token. Candidate and intent
 representations may use frontier proxies.
 
 Traces record calls, prefill time, actual input and output tokens, observation
 and controller time, and injection spans. Abort retains Specialist costs.
 Native cost calibration is pending.
+
+Native Specialist requests use labeled task, reasoning, context and private
+history sections. The response is a JSON object with string fields `work`
+and `draft`.
 
 ## Historical interfaces
 

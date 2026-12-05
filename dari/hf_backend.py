@@ -85,6 +85,7 @@ class HuggingFaceBackend:
         self.last_latency_ms = 0.
         self.profile_timing = False
         self.last_forward_timing = {}
+        self._native_cache = None
         for h in self.handles.values():
             if not isinstance(h.identity, dict) or not h.identity:
                 raise ValueError("Manually loaded models require explicit frozen model/tokenizer identity")
@@ -172,16 +173,44 @@ class HuggingFaceBackend:
     def native_limit(self, model_id):
         return self.handles[model_id].context_limit
 
+    def native_reset_cache(self):
+        self._native_cache = None
+
+    @torch.inference_mode()
+    def native_standard(self, model_id, ids, cap):
+        handle = self.handles[model_id]
+        if handle.temperature != 0:
+            raise ValueError("Independent native reference requires greedy decoding")
+        inputs = torch.tensor([ids], device=_input_device(handle.model))
+        output = handle.model.generate(
+            input_ids=inputs, attention_mask=torch.ones_like(inputs),
+            max_new_tokens=cap, do_sample=False, temperature=None, top_p=None,
+            top_k=None, use_cache=True,
+            pad_token_id=handle.codec.tokenizer.pad_token_id)
+        tokens = output[0, len(ids):].tolist()
+        return tokens, tokens[-1] in self._native_eos(handle)
+
+    @staticmethod
+    def _native_eos(handle):
+        eos = handle.model.generation_config.eos_token_id
+        return set(eos if isinstance(eos, (tuple, list)) else [eos])
+
     @torch.inference_mode()
     def native_generate(self, model_id, ids, cap, seed, rng_state):
         handle = self.handles[model_id]
         device = _input_device(handle.model)
-        context = torch.tensor([ids], device=device)
         past = None
+        cached_length = 0
+        cache, self._native_cache = self._native_cache, None
+        if cache is not None:
+            cached_model, cached_ids, cached_past = cache
+            if cached_model == model_id and len(cached_ids) < len(ids) and ids[:len(cached_ids)] == cached_ids:
+                past = cached_past
+                cached_length = len(cached_ids)
+        context = torch.tensor([ids[cached_length:]], device=device)
         tokens = []
         generator = None
-        eos = handle.model.generation_config.eos_token_id
-        eos = set(eos if isinstance(eos, (tuple, list)) else [eos])
+        eos = self._native_eos(handle)
         keep = "logits_to_keep" in inspect.signature(handle.model.forward).parameters
         started = time.perf_counter()
         prefill = None
@@ -213,8 +242,13 @@ class HuggingFaceBackend:
             else:
                 context = torch.tensor([[token]], device=device)
         hidden = result.hidden_states[-1][0, -1].float().cpu().tolist()
+        if result.past_key_values is not None and tokens[-1] not in eos:
+            self._native_cache = (model_id, ids + tokens[:-1], result.past_key_values)
         return tokens, generator.get_state() if generator else rng_state, tokens[-1] in eos, hidden, {
-            "ms": (time.perf_counter() - started) * 1000, "prefill_ms": prefill}
+            "ms": (time.perf_counter() - started) * 1000, "prefill_ms": prefill,
+            "cached_tokens": cached_length, "input_tokens": len(ids) - cached_length,
+            "forward_calls": len(tokens), "prefill_kind": "incremental" if cached_length else
+            "initial" if cache is None else "replay"}
 
     def generate(self, request: GenerationRequest) -> Generation:
         h = self.handles[request.model_id]
